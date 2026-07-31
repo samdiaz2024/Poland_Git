@@ -1,4 +1,4 @@
-- name: Install and Configure Splunk Universal Forwarder - LINUX ON-PREM EDITION
+- name: Install and Configure Splunk Universal Forwarder - LINUX ON-PREM EDITION - Reloaded
   hosts: all
   become: true
   gather_facts: true
