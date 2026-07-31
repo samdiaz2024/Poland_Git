@@ -1,0 +1,948 @@
+- name: Install and Configure Splunk Universal Forwarder - LINUX ON-PREM EDITION
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    # --- AWX SURVEY VARIABLES ---
+    splunk_version: ""
+    splunk_build: ""
+    deployment_server: ""          # Si se deja vacío, se apunta directo a Splunk Cloud
+    storage_account: "{{ 'mesdevstorage' if 'DEV' in inventory_hostname | upper else 'mesmxstorage' }}"
+    splunk_cloud_force_blob_artifact: true
+    splunk_cloud_app_url: "https://{{ storage_account }}.blob.core.windows.net/mesinstallfiles/BinariesFiles/splunkclouduf.spl"
+    splunk_cloud_ssl_password: ""  # Passphrase opcional para llaves cifradas en Splunk Cloud
+    splunk_index: ""
+    splunk_admin_password: "EstGoL998934"
+    ansible_remote_tmp: "/tmp/.ansible"
+
+    # Recibe la variable del survey de forma cruda
+    log_paths_raw: "{{ log_paths | default('') }}"
+
+    # --- CALCULATED ---
+    splunk_home: "/opt/splunkforwarder"
+    splunk_local_dir: "{{ splunk_home }}/etc/system/local"
+    splunk_apps_dir: "{{ splunk_home }}/etc/apps"
+    splunk_backups_dir: "{{ splunk_home }}/etc/backups"
+    splunk_cloud_app_name: "100_align_splunkcloud"
+    splunk_cloud_backup_pattern: "{{ splunk_cloud_app_name }}_*"
+    splunk_cloud_app_archive: "/mnt/100_align_splunkcloud.zip"
+    splunk_cloud_spl_archive: "/mnt/splunkclouduf.spl"
+    splunk_cloud_app_extract_dir: "/mnt/100_align_splunkcloud_extracted"
+    splunk_rpm: "splunkforwarder-{{ splunk_version }}-{{ splunk_build }}.x86_64.rpm"
+    splunk_url: "https://download.splunk.com/products/universalforwarder/releases/{{ splunk_version }}/linux/{{ splunk_rpm }}"
+
+    # --- SOURCETYPE MAPPING (Centralizado para mantenibilidad) ---
+    sourcetype_default: "linuxlog"
+    sourcetype_map:
+      sos: "sos"
+      livetransfer: "livetransfer"
+      tableloader: "livetransfer"
+      mule: "mule"
+      activemq: "activemq"
+      amq: "activemq"
+      splunk: "splunk"
+      jboss: "jboss"
+
+  tasks:
+    # --- PROCESAMIENTO SEGURO DE VARIABLES ---
+    - name: Convertir string de rutas a lista real por líneas
+      ansible.builtin.set_fact:
+        log_paths_list: "{{ log_paths_raw.splitlines() | map('trim') | reject('equalto','') | list }}"
+
+    - name: Detectar si se usará Splunk Cloud directo
+      ansible.builtin.set_fact:
+        use_splunk_cloud: "{{ (deployment_server | trim | length == 0) or (deployment_server | trim | lower == 'cloud') }}"
+
+    - name: Detectar si AWX entrego passphrase para Splunk Cloud
+      ansible.builtin.set_fact:
+        use_splunk_cloud_ssl_password: "{{ splunk_cloud_ssl_password | default('') | trim | length > 0 }}"
+
+    - name: Detectar modo de artefacto Cloud desde URL
+      ansible.builtin.set_fact:
+        cloud_app_is_spl: "{{ (splunk_cloud_app_url | default('') | lower).endswith('.spl') }}"
+        cloud_force_blob_artifact: "{{ splunk_cloud_force_blob_artifact | default(false) | bool }}"
+      when: use_splunk_cloud
+
+    - name: Inicializar bandera de restauracion desde backup local
+      ansible.builtin.set_fact:
+        cloud_app_source_backup: false
+      when: use_splunk_cloud
+
+    - name: Detectar major version solicitada de Splunk
+      ansible.builtin.set_fact:
+        splunk_requested_major: "{{ (splunk_version | default('0') | regex_replace('^([0-9]+).*', '\\1')) | int }}"
+
+    - name: Validar compatibilidad Splunk vs sistema operativo
+      ansible.builtin.assert:
+        that:
+          - not (
+              (ansible_os_family == 'RedHat') and
+              ((ansible_distribution_major_version | int) <= 7) and
+              (splunk_requested_major | int >= 10)
+            )
+        fail_msg: >-
+          Version incompatible detectada: Splunk {{ splunk_version }} no es soportada en
+          {{ ansible_distribution }} {{ ansible_distribution_version }} (host {{ inventory_hostname }}).
+          Usa una version 9.x para RHEL 7 o migra el host a RHEL 8/9.
+      when: splunk_version | length > 0
+
+    # ---------------------------------------------------------
+    # PREREQUISITO CRÍTICO: Crear usuario/grupo ANTES de cualquier chown
+    # ---------------------------------------------------------
+    - name: Ensure splunk group exists
+      ansible.builtin.group:
+        name: splunk
+        state: present
+
+    - name: Ensure splunk user exists
+      ansible.builtin.user:
+        name: splunk
+        group: splunk
+        home: "{{ splunk_home }}"
+        shell: /sbin/nologin
+        state: present
+
+    # ---------------------------------------------------------
+    # 1. APP DE SPLUNK CLOUD (Idempotente)
+    # ---------------------------------------------------------
+    - name: "CLOUD: Asegurar carpeta de backups local"
+      ansible.builtin.file:
+        path: "{{ splunk_backups_dir }}"
+        state: directory
+        owner: splunk
+        group: splunk
+        mode: '0755'
+      when:
+        - use_splunk_cloud
+
+    - name: "CLOUD: Buscar apps pre_restore residuales"
+      ansible.builtin.find:
+        paths: "{{ splunk_apps_dir }}"
+        patterns: "{{ splunk_cloud_app_name }}.pre_restore_*"
+        file_type: directory
+        recurse: false
+      register: stale_cloud_pre_restore_apps
+      when:
+        - use_splunk_cloud
+
+    - name: "CLOUD: Mover apps pre_restore fuera de etc/apps"
+      ansible.builtin.command:
+        cmd: >-
+          mv {{ item.path }} {{ splunk_backups_dir }}/{{ item.path | basename }}.cleanup_{{ ansible_date_time.epoch }}
+      loop: "{{ stale_cloud_pre_restore_apps.files | default([]) }}"
+      when:
+        - use_splunk_cloud
+        - (stale_cloud_pre_restore_apps.files | default([]) | length) > 0
+
+    - name: "CLOUD: Inicializar estado de app_folder"
+      ansible.builtin.set_fact:
+        app_folder:
+          stat:
+            exists: false
+      when: use_splunk_cloud
+
+    - name: "CLOUD: Verificar si la App de Nube existe"
+      ansible.builtin.stat:
+        path: "{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}"
+      register: app_folder
+      when:
+        - use_splunk_cloud
+
+    - name: "CLOUD: Descargar app SPL desde Azure Blob"
+      ansible.builtin.get_url:
+        url: "{{ splunk_cloud_app_url }}"
+        dest: "{{ splunk_cloud_spl_archive }}"
+        mode: '0644'
+      when:
+        - use_splunk_cloud
+        - cloud_app_is_spl
+        - cloud_force_blob_artifact or (not app_folder.stat.exists)
+        - splunk_cloud_app_url | length > 0
+
+    - name: "CLOUD: Validar que el archivo SPL sea legible"
+      ansible.builtin.command:
+        cmd: "tar -tzf {{ splunk_cloud_spl_archive }}"
+      register: cloud_spl_archive_check
+      changed_when: false
+      failed_when: cloud_spl_archive_check.rc != 0
+      when:
+        - use_splunk_cloud
+        - cloud_app_is_spl
+        - cloud_force_blob_artifact or (not app_folder.stat.exists)
+        - splunk_cloud_app_url | length > 0
+
+    - name: "CLOUD: Verificar credenciales admin para instalar app SPL"
+      ansible.builtin.shell: >-
+        {{ splunk_home }}/bin/splunk list app -auth admin:$SPLUNK_ADMIN_PASSWORD > /dev/null
+      environment:
+        SPLUNK_ADMIN_PASSWORD: "{{ splunk_admin_password }}"
+      register: cloud_spl_auth_check
+      changed_when: false
+      failed_when: false
+      no_log: true
+      when:
+        - use_splunk_cloud
+        - cloud_app_is_spl
+        - cloud_force_blob_artifact or (not app_folder.stat.exists)
+        - splunk_cloud_app_url | length > 0
+
+    - name: "CLOUD: Recuperacion automatica si falla auth inicial (splunk/locks)"
+      block:
+        - name: "CLOUD: STOP SPLUNK"
+          ansible.builtin.systemd:
+            name: splunk.service
+            state: stopped
+
+        - name: "CLOUD: KILL procesos splunkd/splunk residuales"
+          ansible.builtin.shell: |
+            pkill -9 -f '[s]plunkd' || true
+            pkill -9 -f '/opt/splunkforwarder/bin/[s]plunk' || true
+          args:
+            executable: /bin/bash
+          changed_when: false
+          failed_when: false
+
+        - name: "CLOUD: CLEAN LOCKS"
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - "{{ splunk_home }}/var/run/splunk/splunkd.pid"
+            - "{{ splunk_home }}/etc/.ui_login"
+
+        - name: "CLOUD: CLEAN LOCK FILES var/run"
+          ansible.builtin.shell: "rm -f {{ splunk_home }}/var/run/splunk/*.lock"
+          changed_when: false
+          failed_when: false
+
+        - name: "CLOUD: CLEAN LOCK FILES etc"
+          ansible.builtin.shell: "rm -f {{ splunk_home }}/etc/*.lock"
+          changed_when: false
+          failed_when: false
+
+        - name: "CLOUD: Iniciar servicio Splunk"
+          ansible.builtin.systemd:
+            name: splunk.service
+            state: started
+
+        - name: "CLOUD: Esperar splunkd tras recuperacion (max 3 min)"
+          ansible.builtin.shell: |
+            for i in {1..180}; do
+              if systemctl is-active --quiet splunk.service \
+                 && {{ splunk_home }}/bin/splunk status 2>/dev/null | grep -qi 'is running'; then
+                echo "splunkd ready after recovery in $i seconds"
+                exit 0
+              fi
+              sleep 1
+            done
+            echo "Timeout waiting splunkd after recovery"
+            exit 1
+          register: cloud_recovery_wait
+          changed_when: false
+          failed_when: false
+
+        - name: "CLOUD: Reintentar credenciales admin tras recuperacion"
+          ansible.builtin.shell: >-
+            {{ splunk_home }}/bin/splunk list app -auth admin:$SPLUNK_ADMIN_PASSWORD > /dev/null
+          environment:
+            SPLUNK_ADMIN_PASSWORD: "{{ splunk_admin_password }}"
+          register: cloud_spl_auth_check_retry
+          changed_when: false
+          failed_when: false
+          no_log: true
+      when:
+        - use_splunk_cloud
+        - cloud_app_is_spl
+        - cloud_force_blob_artifact or (not app_folder.stat.exists)
+        - splunk_cloud_app_url | length > 0
+        - cloud_spl_auth_check.rc != 0
+
+    - name: "CLOUD: Fallar si las credenciales admin no son validas"
+      ansible.builtin.assert:
+        that:
+          - (cloud_spl_auth_check_retry.rc | default(cloud_spl_auth_check.rc | default(0))) == 0
+        fail_msg: >-
+          Fallo autenticacion de {{ inventory_hostname }} al ejecutar splunk install app.
+          Se intento recuperacion automatica (stop splunk, kill procesos, limpiar locks, start) y aun fallo.
+          Verifica splunk_admin_password en AWX y el estado del usuario admin local en el host.
+      when:
+        - use_splunk_cloud
+        - cloud_app_is_spl
+        - cloud_force_blob_artifact or (not app_folder.stat.exists)
+        - splunk_cloud_app_url | length > 0
+
+    - name: "CLOUD: Verificar que splunkd esta vivo antes de instalar SPL"
+      ansible.builtin.shell: |
+        for i in {1..120}; do
+          if systemctl is-active --quiet splunk.service \
+             && {{ splunk_home }}/bin/splunk status 2>/dev/null | grep -qi 'is running'; then
+            exit 0
+          fi
+          sleep 2
+        done
+        exit 1
+      changed_when: false
+      failed_when: false
+      register: cloud_spl_pre_install_check
+      when:
+        - use_splunk_cloud
+        - cloud_app_is_spl
+        - cloud_force_blob_artifact or (not app_folder.stat.exists)
+        - splunk_cloud_app_url | length > 0
+
+    - name: "CLOUD: Instalar/actualizar app desde SPL"
+      ansible.builtin.shell: >-
+        {{ splunk_home }}/bin/splunk install app {{ splunk_cloud_spl_archive }} -update 1 -auth admin:$SPLUNK_ADMIN_PASSWORD
+      environment:
+        SPLUNK_ADMIN_PASSWORD: "{{ splunk_admin_password }}"
+      register: cloud_spl_install
+      changed_when: true
+      failed_when: cloud_spl_install.rc != 0
+      retries: 3
+      delay: 20
+      until: cloud_spl_install.rc == 0
+      when:
+        - use_splunk_cloud
+        - cloud_app_is_spl
+        - cloud_force_blob_artifact or (not app_folder.stat.exists)
+        - splunk_cloud_app_url | length > 0
+        - cloud_spl_pre_install_check.rc | default(1) == 0
+
+    - name: "CLOUD: Corregir ownership tras instalar app SPL"
+      ansible.builtin.file:
+        path: "{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}"
+        owner: splunk
+        group: splunk
+        recurse: true
+      when:
+        - use_splunk_cloud
+        - cloud_app_is_spl
+        - cloud_force_blob_artifact or (not app_folder.stat.exists)
+
+    - name: "CLOUD: Buscar respaldos locales de la app"
+      ansible.builtin.find:
+        paths: "{{ splunk_backups_dir }}"
+        patterns: "{{ splunk_cloud_backup_pattern }}"
+        file_type: directory
+        recurse: false
+      register: splunk_cloud_backups
+      when:
+        - use_splunk_cloud
+
+    - name: "CLOUD: Seleccionar el respaldo local mas reciente"
+      ansible.builtin.set_fact:
+        splunk_cloud_latest_backup_dir: >-
+          {{
+            (splunk_cloud_backups.files | default([])
+            | sort(attribute='mtime', reverse=true)
+            | map(attribute='path')
+            | list
+            | first) | default('')
+          }}
+      when: use_splunk_cloud
+
+    - name: "CLOUD: Verificar estado del PEM activo"
+      ansible.builtin.stat:
+        path: "{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}/default/align_server.pem"
+      register: active_cloud_pem
+      when:
+        - use_splunk_cloud
+        - app_folder.stat.exists | default(false)
+
+    - name: "CLOUD: Restaurar app desde respaldo local del host"
+      ansible.builtin.shell: |
+        set -e
+        rm -rf "{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}"
+        cp -a "{{ splunk_cloud_latest_backup_dir }}" "{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}"
+        chown -R splunk:splunk "{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}"
+      args:
+        executable: /bin/bash
+      when:
+        - use_splunk_cloud
+        - not cloud_app_is_spl
+        - not cloud_force_blob_artifact
+        - splunk_cloud_latest_backup_dir | length > 0
+        - (not app_folder.stat.exists) or (not active_cloud_pem.stat.exists) or ((active_cloud_pem.stat.size | default(0)) | int == 0)
+
+    - name: "CLOUD: Marcar que la app vino de backup local"
+      ansible.builtin.set_fact:
+        cloud_app_source_backup: true
+      when:
+        - use_splunk_cloud
+        - not cloud_app_is_spl
+        - not cloud_force_blob_artifact
+        - splunk_cloud_latest_backup_dir | length > 0
+        - (not app_folder.stat.exists) or (not active_cloud_pem.stat.exists) or ((active_cloud_pem.stat.size | default(0)) | int == 0)
+
+    - name: "CLOUD: Descargar App de Nube desde Azure Blob si hace falta"
+      ansible.builtin.get_url:
+        url: "{{ splunk_cloud_app_url }}"
+        dest: "{{ splunk_cloud_app_archive }}"
+        mode: '0644'
+      when:
+        - use_splunk_cloud
+        - not cloud_app_is_spl
+        - not cloud_force_blob_artifact
+        - not app_folder.stat.exists
+        - splunk_cloud_latest_backup_dir | default('') | length == 0
+        - splunk_cloud_app_url | length > 0
+
+    - name: "CLOUD: Limpiar directorio temporal de extraccion"
+      ansible.builtin.file:
+        path: "{{ splunk_cloud_app_extract_dir }}"
+        state: absent
+      when:
+        - use_splunk_cloud
+        - not cloud_app_is_spl
+        - not app_folder.stat.exists
+        - splunk_cloud_latest_backup_dir | default('') | length == 0
+        - splunk_cloud_app_url | length > 0
+
+    - name: "CLOUD: Crear directorio temporal de extraccion"
+      ansible.builtin.file:
+        path: "{{ splunk_cloud_app_extract_dir }}"
+        state: directory
+        mode: '0755'
+      when:
+        - use_splunk_cloud
+        - not cloud_app_is_spl
+        - not app_folder.stat.exists
+        - splunk_cloud_latest_backup_dir | default('') | length == 0
+        - splunk_cloud_app_url | length > 0
+
+    - name: "CLOUD: Extraer App de Nube desde zip"
+      ansible.builtin.unarchive:
+        src: "{{ splunk_cloud_app_archive }}"
+        dest: "{{ splunk_cloud_app_extract_dir }}"
+        remote_src: true
+      when:
+        - use_splunk_cloud
+        - not cloud_app_is_spl
+        - not app_folder.stat.exists
+        - splunk_cloud_latest_backup_dir | default('') | length == 0
+        - splunk_cloud_app_url | length > 0
+
+    - name: "CLOUD: Verificar si el zip ya trae carpeta raiz"
+      ansible.builtin.stat:
+        path: "{{ splunk_cloud_app_extract_dir }}/{{ splunk_cloud_app_name }}"
+      register: extracted_cloud_app_root
+      when:
+        - use_splunk_cloud
+        - not cloud_app_is_spl
+        - not app_folder.stat.exists
+        - splunk_cloud_latest_backup_dir | default('') | length == 0
+        - splunk_cloud_app_url | length > 0
+
+    - name: "CLOUD: Crear carpeta destino de la app"
+      ansible.builtin.file:
+        path: "{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}"
+        state: directory
+        owner: splunk
+        group: splunk
+        mode: '0755'
+      when:
+        - use_splunk_cloud
+        - not cloud_app_is_spl
+        - not app_folder.stat.exists
+        - splunk_cloud_latest_backup_dir | default('') | length == 0
+        - splunk_cloud_app_url | length > 0
+
+    - name: "CLOUD: Instalar App de Nube desde contenido extraido"
+      ansible.builtin.shell: >-
+        cp -a {{ splunk_cloud_app_extract_dir }}/. {{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}/
+      when:
+        - use_splunk_cloud
+        - not cloud_app_is_spl
+        - not app_folder.stat.exists
+        - splunk_cloud_latest_backup_dir | default('') | length == 0
+        - splunk_cloud_app_url | length > 0
+        - not extracted_cloud_app_root.stat.exists
+
+    - name: "CLOUD: Instalar App de Nube desde carpeta raiz extraida"
+      ansible.builtin.shell: >-
+        cp -a {{ splunk_cloud_app_extract_dir }}/{{ splunk_cloud_app_name }}/. {{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}/
+      when:
+        - use_splunk_cloud
+        - not cloud_app_is_spl
+        - not app_folder.stat.exists
+        - splunk_cloud_latest_backup_dir | default('') | length == 0
+        - splunk_cloud_app_url | length > 0
+        - extracted_cloud_app_root.stat.exists
+
+    - name: "CLOUD: Corregir ownership de la app instalada"
+      ansible.builtin.file:
+        path: "{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}"
+        owner: splunk
+        group: splunk
+        recurse: true
+      when:
+        - use_splunk_cloud
+        - not cloud_app_is_spl
+        - not app_folder.stat.exists
+        - splunk_cloud_latest_backup_dir | default('') | length == 0
+        - splunk_cloud_app_url | length > 0
+
+    - name: "CLOUD: Verificar si ya existe local/outputs.conf en la app"
+      ansible.builtin.stat:
+        path: "{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}/local/outputs.conf"
+      register: cloud_local_outputs
+      when: use_splunk_cloud
+
+    - name: "CLOUD: Verificar si existe system/local/outputs.conf heredado"
+      ansible.builtin.stat:
+        path: "{{ splunk_local_dir }}/outputs.conf"
+      register: cloud_system_local_outputs
+      when: use_splunk_cloud
+
+    - name: "CLOUD: Respaldar system/local/outputs.conf heredado"
+      ansible.builtin.copy:
+        src: "{{ splunk_local_dir }}/outputs.conf"
+        dest: "{{ splunk_backups_dir }}/outputs.conf.system_local_{{ ansible_date_time.epoch }}"
+        remote_src: true
+        owner: splunk
+        group: splunk
+        mode: '0600'
+      when:
+        - use_splunk_cloud
+        - cloud_system_local_outputs.stat.exists | default(false)
+
+    - name: "CLOUD: Eliminar system/local/outputs.conf para evitar override de Cloud"
+      ansible.builtin.file:
+        path: "{{ splunk_local_dir }}/outputs.conf"
+        state: absent
+      when:
+        - use_splunk_cloud
+        - cloud_system_local_outputs.stat.exists | default(false)
+
+    - name: "CLOUD: Eliminar local/outputs.conf no portable si no hay secreto local valido"
+      ansible.builtin.file:
+        path: "{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}/local/outputs.conf"
+        state: absent
+      when:
+        - use_splunk_cloud
+        - not cloud_app_is_spl
+        - not use_splunk_cloud_ssl_password
+        - not cloud_app_source_backup
+
+    - name: "CLOUD: Crear local/outputs.conf limpio con sslPassword desde AWX"
+      ansible.builtin.copy:
+        dest: "{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}/local/outputs.conf"
+        owner: splunk
+        group: splunk
+        mode: '0600'
+        content: |
+          [tcpout]
+          sslPassword = {{ splunk_cloud_ssl_password }}
+          channelReapInterval = 60000
+          channelReapLowater = 10
+          channelTTL = 300000
+          dnsResolutionInterval = 300
+          negotiateNewProtocol = true
+          polling_interval = 5
+          socksResolveDNS = false
+      when:
+        - use_splunk_cloud
+        - use_splunk_cloud_ssl_password
+
+    - name: "CLOUD: Eliminar zip temporal de la App de Nube"
+      ansible.builtin.file:
+        path: "{{ splunk_cloud_app_archive }}"
+        state: absent
+      when:
+        - use_splunk_cloud
+        - not cloud_app_is_spl
+        - splunk_cloud_app_url | length > 0
+
+    - name: "CLOUD: Eliminar directorio temporal de extraccion"
+      ansible.builtin.file:
+        path: "{{ splunk_cloud_app_extract_dir }}"
+        state: absent
+      when:
+        - use_splunk_cloud
+        - not cloud_app_is_spl
+        - splunk_cloud_app_url | length > 0
+
+    - name: "CLOUD: Eliminar paquete SPL temporal"
+      ansible.builtin.file:
+        path: "{{ splunk_cloud_spl_archive }}"
+        state: absent
+      when:
+        - use_splunk_cloud
+        - cloud_app_is_spl
+        - splunk_cloud_app_url | length > 0
+
+    - name: "CLOUD: Verificar nuevamente si la App de Nube existe"
+      ansible.builtin.stat:
+        path: "{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}"
+      register: cloud_app_ready
+      when:
+        - use_splunk_cloud
+
+    - name: "CLOUD: Falla si no existe la App de Nube para certificados"
+      ansible.builtin.assert:
+        that:
+          - cloud_app_ready.stat.exists
+        fail_msg: >-
+          Splunk Cloud requiere la app {{ splunk_cloud_app_name }} con sus certificados.
+          No existe en {{ splunk_apps_dir }} y no se pudo descargar desde {{ splunk_cloud_app_url }}.
+        success_msg: "La app de Splunk Cloud esta disponible para configuracion directa."
+      when:
+        - use_splunk_cloud
+
+    - name: "CLOUD: Validar archivos requeridos de certificados"
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}/default/align_server.pem"
+        - "{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}/default/align_cacert.pem"
+      register: cloud_cert_files
+      when:
+        - use_splunk_cloud
+
+    - name: "CLOUD: Fallar si falta el material TLS requerido"
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+          - (item.stat.size | default(1) | int) > 0
+        fail_msg: >-
+          Falta el archivo TLS requerido para Splunk Cloud: {{ item.stat.path | default(item.item) }}.
+          Corrige el paquete {{ splunk_cloud_app_name }} antes de reiniciar el forwarder.
+      loop: "{{ cloud_cert_files.results | default([]) }}"
+      when:
+        - use_splunk_cloud
+
+    - name: "CLOUD: Validar que align_server.pem incluya una llave privada"
+      ansible.builtin.shell: |
+        set -e
+        pem="{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}/default/align_server.pem"
+        grep -Eq 'BEGIN (RSA |EC |ENCRYPTED |)PRIVATE KEY' "$pem"
+      args:
+        executable: /bin/bash
+      register: cloud_client_key_validation
+      changed_when: false
+      failed_when: false
+      when:
+        - use_splunk_cloud
+
+    - name: "CLOUD: Detectar si align_server.pem esta cifrado"
+      ansible.builtin.shell: |
+        pem="{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}/default/align_server.pem"
+        grep -q 'ENCRYPTED' "$pem"
+      args:
+        executable: /bin/bash
+      register: cloud_client_key_encrypted
+      changed_when: false
+      failed_when: false
+      when:
+        - use_splunk_cloud
+
+    - name: "CLOUD: Detectar sslPassword en local/outputs.conf"
+      ansible.builtin.shell: |
+        grep -Eq '^\s*sslPassword\s*=' "{{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}/local/outputs.conf"
+      args:
+        executable: /bin/bash
+      register: cloud_local_ssl_password_line
+      changed_when: false
+      failed_when: false
+      when:
+        - use_splunk_cloud
+        - cloud_local_outputs.stat.exists | default(false)
+
+    - name: "CLOUD: Fallar si align_server.pem no es usable por Splunk UF"
+      ansible.builtin.assert:
+        that:
+          - cloud_client_key_validation.rc == 0
+          - cloud_client_key_encrypted.rc != 0 or use_splunk_cloud_ssl_password or (cloud_local_ssl_password_line.rc | default(1)) == 0
+        fail_msg: >-
+          El archivo {{ splunk_apps_dir }}/{{ splunk_cloud_app_name }}/default/align_server.pem no contiene una llave privada usable por Splunk UF.
+          Si la llave esta cifrada, debes enviar splunk_cloud_ssl_password desde AWX o conservar un local/outputs.conf valido del host.
+          Si no tienes esa passphrase, reempaqueta {{ splunk_cloud_app_name }} con una private key sin passphrase.
+        success_msg: "El PEM de cliente para Splunk Cloud es usable por el forwarder con la configuracion actual."
+      when:
+        - use_splunk_cloud
+
+    # ---------------------------------------------------------
+    # 0.5 DETECTAR VERSIÓN ACTUAL EN EL SISTEMA
+    # ---------------------------------------------------------
+    - name: Consultar versión actual de Splunk via RPM
+      ansible.builtin.command: rpm -q splunkforwarder
+      register: splunk_rpm_check
+      failed_when: false
+      changed_when: false
+    - name: Determinar si se requiere Reinstalación/Upgrade
+      ansible.builtin.set_fact:
+        force_reinstall: >-
+          {{
+            splunk_rpm_check.rc != 0 or
+            splunk_version not in splunk_rpm_check.stdout or
+            splunk_build not in splunk_rpm_check.stdout
+          }}
+
+    # ---------------------------------------------------------
+    # 2. INSTALACIÓN / UPGRADE (Flujo Unificado)
+    # ---------------------------------------------------------
+    - name: "INSTALACIÓN: Ejecutar ciclo completo si es necesario"
+      when: force_reinstall
+      block:
+        - name: "PURGA: Detener servicio activo de Splunk"
+          ansible.builtin.systemd:
+            name: splunk.service
+            state: stopped
+          failed_when: false
+
+        - name: "PURGA: Eliminar procesos residuales de Splunk"
+          ansible.builtin.shell: |
+            pkill -9 -f 'splunkd -p 8089 start' || true
+            pkill -9 -f '\[splunkd pid=.*process-runner\]' || true
+            pkill -9 -f '/opt/splunkforwarder/bin/splunk start' || true
+            pkill -9 -f '[s]plunkd' || true
+          args:
+            executable: /bin/bash
+
+        - name: "PURGA: Limpiar archivos de bloqueo, PID y Fishbucket"
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - "{{ splunk_home }}/var/run/splunk/splunkd.pid"
+            - "{{ splunk_home }}/etc/.ui_login"
+            - "{{ splunk_home }}/var/run/splunk/splunk.lock"
+            - "{{ splunk_home }}/var/lib/splunk/fishbucket"
+
+        - name: "INSTALACIÓN: Descargar RPM de Splunk"
+          ansible.builtin.get_url:
+            url: "{{ splunk_url }}"
+            dest: "/mnt/{{ splunk_rpm }}"
+            tmp_dest: /mnt
+            mode: '0644'
+
+        - name: "INSTALACIÓN: Instalar Splunk Universal Forwarder desde RPM"
+          ansible.builtin.yum:
+            name: "/mnt/{{ splunk_rpm }}"
+            state: present
+            allow_downgrade: true
+
+        - name: "CONFIG: Crear user-seed.conf para la contraseña de admin"
+          ansible.builtin.copy:
+            dest: "{{ splunk_local_dir }}/user-seed.conf"
+            owner: splunk
+            group: splunk
+            mode: '0600'
+            unsafe_writes: true
+            content: |
+              [user_info]
+              USERNAME = admin
+              PASSWORD = {{ splunk_admin_password }}
+
+        - name: "CONFIG: Asegurar que splunk es dueño de su directorio"
+          ansible.builtin.file:
+            path: "{{ splunk_home }}"
+            owner: splunk
+            group: splunk
+            recurse: true
+
+        - name: "CONFIG: Prevenir conflicto de usuario en systemd"
+          ansible.builtin.lineinfile:
+            path: "{{ splunk_home }}/etc/splunk-launch.conf"
+            regexp: '^SPLUNK_OS_USER'
+            state: absent
+          failed_when: false
+        
+        - name: "CONFIG: Asegurar que Splunk está detenido antes de la configuración final"
+          ansible.builtin.systemd:
+            name: splunk.service
+            state: stopped
+        
+        - name: "CONFIG: Limpiar RPM descargado"
+          ansible.builtin.file:
+            path: "/mnt/{{ splunk_rpm }}"
+            state: absent
+
+    # ---------------------------------------------------------
+    # 3. CONFIGURACIONES (Se ejecuta SIEMPRE para actualizar rutas o servers)
+    # ---------------------------------------------------------
+    - name: Ensure local config directory exists and is writable
+      ansible.builtin.file:
+        path: "{{ splunk_local_dir }}"
+        state: directory
+        owner: splunk
+        group: splunk
+        mode: '0755'
+
+    - name: Configure outputs.conf (Apunta al Heavy Forwarder local)
+      ansible.builtin.copy:
+        dest: "{{ splunk_local_dir }}/outputs.conf"
+        owner: splunk
+        group: splunk
+        mode: '0644'
+        unsafe_writes: true
+        content: |
+          [tcpout]
+          defaultGroup = default-autolb-group
+          maxConnectionsPerIndexer = 2
+          maxFailuresPerInterval = 2
+          secsInFailureInterval = 600
+          autoLBFrequency = 30
+
+          [tcpout:default-autolb-group]
+          server = {{ deployment_server | trim }}:9997
+      when: not use_splunk_cloud
+
+    - name: Configure inputs.conf con Clasificación Inteligente de Sourcetypes
+      ansible.builtin.copy:
+        dest: "{{ splunk_local_dir }}/inputs.conf"
+        owner: splunk
+        group: splunk
+        mode: '0644'
+        unsafe_writes: true
+        content: |
+          [default]
+          host = {{ ansible_hostname }}
+
+          # System logs
+          [monitor:///var/log/messages]
+          disabled = 0
+          index = {{ splunk_index }}
+          sourcetype = syslog
+
+          [monitor:///var/log/secure]
+          disabled = 0
+          index = {{ splunk_index }}
+          sourcetype = syslog
+
+          # Application logs (Mapeo dinámico con log_paths_list)
+          {% for path in log_paths_list %}
+          {% if 'var/log/messages' not in path and 'var/log/secure' not in path %}
+          {% set sourcetype_found = namespace(value=sourcetype_default) %}
+          {% for key, value in sourcetype_map.items() %}
+          {% if key in path | lower %}
+          {% set sourcetype_found.value = value %}
+          {% endif %}
+          {% endfor %}
+          [monitor://{{ path }}]
+          disabled = 0
+          index = {{ splunk_index }}
+          sourcetype = {{ sourcetype_found.value }}
+
+          {% endif %}
+          {% endfor %}
+
+    - name: Configure deploymentclient.conf (Apunta al Deployment Server local)
+      ansible.builtin.copy:
+        dest: "{{ splunk_local_dir }}/deploymentclient.conf"
+        owner: splunk
+        group: splunk
+        mode: '0644'
+        unsafe_writes: true
+        content: |
+          [target-broker:deploymentServer]
+          targetUri = {{ deployment_server | trim }}:8089
+      when: not use_splunk_cloud
+
+    - name: Remove deploymentclient.conf when using Splunk Cloud directly
+      ansible.builtin.file:
+        path: "{{ splunk_local_dir }}/deploymentclient.conf"
+        state: absent
+      when: use_splunk_cloud
+
+    # ---------------------------------------------------------
+    # 5. DYNAMIC LOG PERMISSIONS
+    # ---------------------------------------------------------
+    - name: Instalar herramientas de ACL si no existen
+      ansible.builtin.package:
+        name: acl
+        state: present
+
+    - name: Otorgar permisos de lectura/ejecución al usuario 'splunk' con ACLs
+      ansible.posix.acl:
+        path: "{{ item }}"
+        entity: splunk
+        etype: user
+        permissions: rX
+        state: present
+        recursive: true
+      loop: "{{ log_paths_list | map('dirname') | unique | list }}"
+      when:
+        - item is defined
+        - item | length > 0
+        - item.startswith('/')
+
+    # ---------------------------------------------------------
+    # 6. SYSTEMD CONFIGURATION
+    # ---------------------------------------------------------
+    - name: Create splunk systemd service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/splunk.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Splunk Universal Forwarder
+          After=network-online.target
+
+          [Service]
+          Type=simple
+          User=splunk
+          Group=splunk
+          ExecStart={{ splunk_home }}/bin/splunk _internal_launch_under_systemd
+          ExecStop={{ splunk_home }}/bin/splunk stop
+          Restart=on-failure
+          RestartSec=10
+          KillMode=mixed
+          KillSignal=SIGINT
+          TimeoutStopSec=10min
+          LimitNOFILE=65536
+          SuccessExitStatus=51 52
+          RestartPreventExitStatus=51
+          RestartForceExitStatus=52
+          Delegate=true
+
+          [Install]
+          WantedBy=multi-user.target
+
+    # ---------------------------------------------------------
+    # 7. STARTUP SEQUENCE
+    # ---------------------------------------------------------
+    - name: Reload systemd daemon
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Enable and start Splunk Forwarder via Systemd
+      ansible.builtin.systemd:
+        name: splunk.service
+        state: restarted
+        enabled: yes
+
+    # ---------------------------------------------------------
+    # 8. VALIDATION & VERIFICATION
+    # ---------------------------------------------------------
+    - name: "STARTUP: Esperar a que Splunk se estabilice completamente (max 2 min)"
+      ansible.builtin.shell: |
+        for i in {1..120}; do
+          if {{ splunk_home }}/bin/splunk status 2>/dev/null | grep -qi 'is running'; then
+            echo "Splunkd está estable tras el reinicio."
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "Timeout esperando a que Splunk se estabilice."
+        exit 1
+      register: splunk_stability_check
+      changed_when: false
+      failed_when: splunk_stability_check.rc != 0
+
+    - name: Verify connection to Deployment Server
+      ansible.builtin.shell: tail -50 {{ splunk_home }}/var/log/splunk/splunkd.log | grep -E 'Connected to idx|TcpOutEloop|DSConnection' | head -1
+      register: server_connection
+      failed_when: false
+      changed_when: false
+
+    - name: Display connection status
+      ansible.builtin.debug:
+        var: server_connection.stdout
+      failed_when: false
+
+  handlers:
+    - name: Reload systemd daemon
+      ansible.builtin.systemd:
+        daemon_reload: true
