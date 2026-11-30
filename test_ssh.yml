@@ -4,5 +4,6 @@
   gather_facts: false
 
   tasks:
-    - name: Test Ansible connection
-      ansible.builtin.ping:
+    - name: Test SSH connection without Python
+      ansible.builtin.raw: 'echo "AWX_SSH_OK user=$(whoami) host=$(hostname)"'
+      changed_when: false
